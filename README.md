@@ -162,24 +162,70 @@ class Orders::SyncWorker
 end
 ```
 
-### Enqueuing Standalone, Bulk & Cross-Runtime Jobs
+### Enqueuing Jobs One-by-One
 
 ```ruby
-# 1. Idiomatic class helpers
+# Idiomatic class helpers (queue / retries / uniqueness come from kbatch_options)
 Orders::SyncWorker.perform_async({ order_id: 101 }, tenant_id: "acme")
-Orders::SyncWorker.perform_in(300, { order_id: 101 }, tenant_id: "acme")
+Orders::SyncWorker.perform_in(300, { order_id: 102 }, tenant_id: "acme") # 5 minutes
 
-# 2. Enqueue a Go worker directly from Rails (routing & encryption auto-discovered from kb:cfg:handlers!)
+# Absolute schedule (max horizon 14 days) + deadline: skipped, never retried, if not started in time
+Orders::SyncWorker.perform_async(
+  { order_id: 103 },
+  run_at: 2.hours.from_now,
+  expire_at: 3.hours.from_now
+)
+
+# Per-call overrides: custom id (idempotency key), priority, retries, uniqueness, encryption
+Orders::SyncWorker.perform_async(
+  { order_id: 104 },
+  id: "sync-order-104",
+  priority: 5,
+  retries: 2,
+  uniq: true,              # until_executed; or uniq: :while_executing for 0 B of Redis while queued
+  uniq_ttl: 600,
+  encrypt: true            # needs KBATCH_ENCRYPTION_KEYS
+)
+
+# Enqueue a Go handler by name from Rails (routing is auto-discovered from kb:cfg:handlers)
 KBatch.enqueue("segment.export", { segment_id: 42 }, tenant_id: "acme")
+KBatch.enqueue_in(60, "segment.export", { segment_id: 43 })
 KBatch.enqueue_at(2.hours.from_now, "ledger.reconcile", { account_id: 9 })
 
-# 3. High-throughput bulk enqueue (pipelined uniqueness + 500-msg librdkafka async batches)
-KBatch.enqueue_many([
-  { job_type: "Orders::SyncWorker", args: { order_id: 1 }, tenant_id: "acme" },
-  { job_type: "Orders::SyncWorker", args: { order_id: 2 }, tenant_id: "acme" },
-  { job_type: "segment.export",     args: { segment_id: 9 }, runtime: "go" }
-])
+# The result tells you what happened
+res = KBatch.enqueue("segment.export", { segment_id: 44 }, uniq: true)
+res[:job_id]    # => "7f1c..."
+res[:deduped]   # => true when an identical unique job is already queued
 ```
+
+Per-call options (all work on `perform_async`, `perform_in`, `KBatch.enqueue*`, `enqueue_many` items and `batch.push`):
+
+| Option | Meaning |
+| :--- | :--- |
+| `tenant_id:` | WFQ tenant for fair scheduling & tenant guard |
+| `queue:` / `priority:` / `retries:` | Per-call override of `kbatch_options` (`priority` 0 = highest) |
+| `run_at:` / `perform_in(sec, ...)` | Delay up to 14 days (cascading Kafka timing wheel, `0 B` Redis) |
+| `expire_at:` | Skip (no retry, no DLT, batch counts it as success) if not started by then |
+| `uniq: true \| :while_executing`, `uniq_ttl:` | Deduplicate (see section 7); the result has `deduped: true` when skipped |
+| `encrypt: true` | AES-256-GCM args at rest |
+| `id:` | Your own job id, usable as an idempotency key |
+
+### Bulk Enqueue (`KBatch.enqueue_many`)
+
+`enqueue_many` claims all uniqueness locks in one Redis pipeline and produces to Kafka in 500-record async batches, so it is the right call for anything beyond a few jobs. Items may mix Ruby and Go handlers; results come back in the same order as the input.
+
+```ruby
+Order.where(synced: false).in_batches(of: 5_000) do |rel|
+  items = rel.pluck(:id, :tenant_id).map do |id, tenant|
+    { job_type: "Orders::SyncWorker", args: { order_id: id }, tenant_id: tenant.to_s, uniq: true }
+  end
+  results = KBatch.enqueue_many(items) # same order as `items`
+  deduped = results.count { |r| r[:deduped] }
+  puts "enqueued=#{results.size - deduped} deduped=#{deduped}"
+end
+```
+
+> Prefer chunks of ~1,000-5,000 items. If Kafka is down, jobs are durably spilled to the Redis outbox (`result[:spooled]`) and forwarded by `kbatch-control` once it recovers, so a successful return always means "accepted".
 
 ### Controlling Failure & Retry Behavior Inside `#perform`
 - **Normal `StandardError`:** Retried with Sidekiq-style jittered polynomial backoff `min(24h, 5 + attempt^4 + rand(0..9)*(attempt + 1))` up to `retries`.
@@ -218,6 +264,61 @@ st.progress        # => 1.0
 # Cancel in <50ms across all Go + Ruby pods via Redis Pub/Sub:
 batch.cancel!
 ```
+
+### Pushing Jobs One-by-One and in Bulk
+
+`batch.push` adds one job, `batch.push_many` reserves a window of sequence numbers and publishes the whole array in one round trip. Both can be called repeatedly (and from several threads) before the batch is sealed; the block form seals for you.
+
+```ruby
+batch = KBatch::Batch.create(
+  description: "End-of-Day Tenant Settlement",
+  on_success:  { job_type: "Billing::SendReceiptWorker", args: { org_id: 77 } },
+  on_complete: { job_type: "segment.export",             args: { segment_id: 1 } }, # Go callback!
+  on_death:    { job_type: "Alerts::PagerDutyWorker",    args: { severity: "high" } }
+)
+
+# Block form: seals automatically when the block returns.
+batch.jobs do
+  batch.push("Orders::SyncWorker", { order_id: 1 }, tenant_id: "org_77")            # one by one
+  batch.push_many(                                                                   # in bulk
+    (2..1_001).map { |i| { job_type: "Orders::SyncWorker", args: { order_id: i }, tenant_id: "org_77" } }
+  )
+end
+
+st = batch.status   # O(1)
+puts "#{st.status} #{st.completed_count}/#{st.total_jobs} failed=#{st.failed_count} #{(st.progress * 100).round}%"
+
+batch.cancel!       # stops all queued jobs on every Go + Ruby pod in <50ms
+batch
+```
+
+Without the block form, call `batch.seal!` yourself after the **last** push. Callbacks can only fire on a sealed batch.
+
+### Polyglot Batches (Ruby + Go in One Batch)
+
+```ruby
+batch = KBatch::Batch.create(
+  description: "Polyglot settlement",
+  on_success: { job_type: "batch.done", args: { org_id: 77 } }, # Go callback
+  on_death:   { job_type: "Billing::SendReceiptWorker", args: { org_id: 77 } }
+)
+batch.jobs do
+  batch.push("Orders::SyncWorker", { order_id: 7 })                                 # Ruby (class name)
+  batch.push("invoice.render_pdf", { org_id: 77 }, runtime: "go", queue: "pdf")     # Go
+end
+batch
+```
+
+The mirror image (a Go producer pushing Ruby jobs, Go callbacks, a Go worker pool) is in the [`kbatch-go` cookbook](../kbatch-go/README.md#cookbook-enqueue-bulk-batches-cron--cross-runtime). Quick reference:
+
+| Producer | Target handler | How to enqueue | How routing is decided |
+| :--- | :--- | :--- | :--- |
+| Ruby | Ruby | `Orders::SyncWorker.perform_async(args)` | Class helper uses its own `kbatch_options` |
+| Ruby | Go | `KBatch.enqueue("segment.export", args)` | Auto-discovered from `kb:cfg:handlers` (published by Go workers on boot); force with `runtime: "go"` |
+| Go | Go | `cl.Enqueue(ctx, "segment.export", args)` | Auto-discovered from `kb:cfg:handlers` |
+| Go | Ruby | `cl.Enqueue(ctx, "Orders::SyncWorker", args)` | A `::` in the job type means Ruby; otherwise `kbatch.WithRuntime(kbatch.RuntimeRuby)` |
+
+Rules that make cross-runtime safe: `args` is always a JSON **object**; Ruby handlers see **string keys** (`args["order_id"]`), Go handlers decode into a struct via `json` tags; uniqueness fingerprints, encryption keys (`KBATCH_ENCRYPTION_KEYS`), batches, callbacks and cron schedules are byte-compatible across both runtimes, so any combination works inside one batch.
 
 ### Callback Semantics
 - **`on_death`:** Fires **at most once**, immediately when the **first** job in the batch permanently fails (hits DLT), without waiting for sibling jobs to finish.
@@ -326,19 +427,38 @@ Noisy-neighbor protection is built into KBatch's two WFQ lanes (`fairness: :time
 
 ## 11. Recurring Cron Schedules
 
-KBatch runs cluster-singleton cron schedules inside `kbatch-control` using Redis `SET NX` per-minute fire locks and backs up definitions to the compacted `kbatch.config` Kafka topic (**zero SQL tables required**):
+KBatch runs cluster-singleton cron schedules inside `kbatch-control` using Redis `SET NX` per-minute fire locks and backs up definitions to the compacted `kbatch.config` Kafka topic (**zero SQL tables required**). A schedule can target a Ruby or a Go handler, and can be managed from Ruby, from Go (`client.UpsertCron`), or from the web console; they all write the same `kb:cfg:cron` hash.
 
 ```ruby
 KBatch.upsert_cron(
-  name: "hourly_ billing_reconcile",
-  cron: "0 * * * *",              # standard 5-field cron or @every_minute, @hourly, @daily, @weekly, @monthly
-  tz: "America/New_York",         # IANA timezone
+  name: "hourly-billing-reconcile",
+  cron: "0 * * * *",              # 5-field cron, or @every_minute @hourly @daily @weekly @monthly
+  tz: "America/New_York",
   job_type: "Billing::ReconcileWorker",
   queue: :billing,
   args: { mode: "incremental" },
-  misfire_policy: "fire_once"     # "fire_once" | "skip" | "backfill"
+  misfire_policy: "fire_once"     # "skip" | "backfill" (max 100 missed fires)
 )
+
+# A Go handler, nightly (runtime inferred from kb:cfg:handlers; force with runtime: "go")
+KBatch.upsert_cron(name: "nightly-export", cron: "0 2 * * *", job_type: "segment.export",
+                   args: { segment_id: 42 }, tenant_id: "acme")
+
+KBatch.crons.each do |c|
+  puts "#{c.name} #{c.cron} enabled=#{c.enabled?} next=#{c.next_run_at} last_job=#{c.last_job_id}"
+end
+
+KBatch.disable_cron("nightly-export")
+KBatch.enable_cron("nightly-export")
+KBatch.trigger_cron("nightly-export")            # fire once right now
+KBatch.delete_cron("hourly-billing-reconcile")
 ```
+
+- **Cron syntax:** standard 5 fields (`*/5 9-17 * * 1-5`, ...) or `@every_minute`, `@hourly`, `@daily`, `@weekly`, `@monthly`.
+- **Timezone:** any IANA zone (`tz:`); DST is handled by evaluating the expression in that zone.
+- **Misfire policy** (control plane was down when a fire was due): `fire_once` (default, one catch-up fire), `skip`, or `backfill` (up to 100 missed fires).
+- **Exactly one fire** per scheduled minute even with many `kbatch-control` pods (Redis `SET NX EX 7d` per fire instant). Each fire is a normal job with the deterministic id `cron:<name>:<unix_ts>`, so retries, tenant fairness, priority and batches apply; handler `uniq` settings are **not** applied to cron fires, so make handlers idempotent (or guard them with a `KBatch::RateLimit.concurrent` limiter) if a slow run must never overlap the next fire.
+- Edits take effect on the next 1s control tick; invalid expressions/timezones are rejected at `upsert_cron` time.
 
 ---
 
