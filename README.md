@@ -1,5 +1,8 @@
 # KBatch (`kbatch` Ruby Gem — v2)
 
+[![CI](https://github.com/y-shashank/kbatch-ruby/actions/workflows/ci.yml/badge.svg)](https://github.com/y-shashank/kbatch-ruby/actions/workflows/ci.yml)
+[![coverage](.github/badges/coverage.svg)](https://github.com/y-shashank/kbatch-ruby/actions/workflows/ci.yml)
+
 Production-grade distributed background job, workflow batch, and multi-tenant fair-queuing engine for Ruby & Rails—powered by **Apache Kafka** for durable, virtually unlimited backlog storage and **Redis 7+** strictly for bounded dispatch windows, atomic leases, and compact bitmaps. 100% wire-, batch-, uniqueness-, encryption-, and rate-limit-compatible with [`kbatch-go`](../kbatch-go).
 
 ---
@@ -831,4 +834,13 @@ bundle exec rspec
 # Full suite including real-Redis Lua state machine, rate limiter, batch compaction & worker engine specs
 # (point KBATCH_TEST_REDIS_URL at an isolated throwaway DB — it calls FLUSHDB!):
 KBATCH_TEST_REDIS_URL=redis://127.0.0.1:16379/15 bundle exec rspec
+```
+
+### CI & Coverage
+
+GitHub Actions (`.github/workflows/ci.yml`) runs the full suite on Ruby 3.2 and 3.3 against a real Redis 7 service on every push and pull request, so the Lua state machines, rate limiters, batch compaction and worker engine are exercised for real. Line coverage (SimpleCov) is shown in the job summary, uploaded as an HTML artifact, and written to `.github/badges/coverage.svg` (the badge above) on every push to the default branch.
+
+```bash
+COVERAGE=1 KBATCH_TEST_REDIS_URL=redis://127.0.0.1:16379/15 bundle exec rspec
+open coverage/index.html
 ```

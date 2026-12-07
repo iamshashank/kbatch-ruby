@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: RSpec (Ruby ${{ matrix.ruby }}, real Redis)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # only used to refresh the coverage badge on pushes to the default branch
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby: ["3.2", "3.3"]
+    services:
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      # Throwaway database: the real-Redis specs FLUSHDB it.
+      KBATCH_TEST_REDIS_URL: redis://127.0.0.1:6379/15
+      COVERAGE: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          bundler-cache: true
+
+      - name: Syntax-check README recipes
+        run: ruby -c examples/recipes.rb
+
+      - name: Run specs (unit + real-Redis Lua / worker engine) with coverage
+        run: bundle exec rspec --format progress
+
+      - name: Coverage summary
+        id: cov
+        run: |
+          pct=$(ruby -rjson -e 'puts JSON.parse(File.read("coverage/.last_run.json")).dig("result", "line")')
+          echo "total=${pct}" >> "$GITHUB_OUTPUT"
+          echo "### Ruby ${{ matrix.ruby }} line coverage: **${pct}%**" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage report
+        if: matrix.ruby == '3.3'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage/
+
+      - name: Refresh coverage badge
+        if: matrix.ruby == '3.3' && github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
+        continue-on-error: true # e.g. protected branch: specs still gate the build
+        run: |
+          .github/scripts/coverage-badge.sh "${{ steps.cov.outputs.total }}" .github/badges/coverage.svg
+          if ! git diff --quiet -- .github/badges/coverage.svg; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .github/badges/coverage.svg
+            git commit -m "chore(ci): update coverage badge to ${{ steps.cov.outputs.total }}% [skip ci]"
+            git push
+          fi
