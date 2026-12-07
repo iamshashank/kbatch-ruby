@@ -1,0 +1,38 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "optparse"
+require_relative "../lib/kbatch"
+
+require_file = "./config/environment.rb"
+
+OptionParser.new do |opts|
+  opts.banner = "Usage: kbatch work [options]"
+
+  opts.on("-r", "--require PATH", "File to require before forking (default ./config/environment.rb)") do |v|
+    require_file = v
+  end
+  opts.on("-w", "--workers COUNT", Integer, "Forked worker OS processes (0 = Etc.nprocessors)") do |v|
+    KBatch.config.workers = v
+  end
+  opts.on("-c", "--concurrency COUNT", Integer, "Threads per worker process") do |v|
+    KBatch.config.concurrency = v
+  end
+  opts.on("-q", "--queues q1,q2", Array, "Optional queue filter") do |v|
+    KBatch.config.queues = v
+  end
+end.parse!
+
+if File.exist?(require_file)
+  require File.expand_path(require_file)
+end
+
+if KBatch.config.workers == 1
+  engine = KBatch::Worker::Engine.new(config: KBatch.config)
+  %w[INT TERM].each { |sig| Signal.trap(sig) { engine.stop! } }
+  %w[TSTP USR1].each { |sig| Signal.trap(sig) { engine.quiet! } }
+  Signal.trap("USR2") { engine.resume! }
+  engine.run
+else
+  KBatch::Supervisor.new(config: KBatch.config).run
+end

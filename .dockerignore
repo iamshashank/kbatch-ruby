@@ -1,0 +1,8 @@
+.git
+frontend/node_modules
+frontend/dist
+*.gem
+spec
+coverage
+tmp
+vendor

@@ -1,0 +1,8 @@
+*.gem
+.bundle/
+vendor/bundle/
+coverage/
+tmp/
+.DS_Store
+frontend/node_modules/
+frontend/*.tsbuildinfo
