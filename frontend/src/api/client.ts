@@ -107,6 +107,33 @@ export type Latency = {
   histogram: { le: string; count: number }[]
 }
 
+export type TenantPerfRow = PerfRow & {
+  weight: number | null
+  cap: number | null
+  paused: boolean
+  ready: number
+  inflight: number
+  cpu_ms: number
+  share_pct: number
+  expected_share_pct: number | null
+  cpu_share_pct: number
+}
+
+export type TenantSeries = {
+  name: string
+  data: number[]
+}
+
+export type FairnessSummary = {
+  jain_throughput: number | null
+  jain_cpu: number | null
+  active_tenants: number
+  total_tenant_jobs: number
+  paused_tenants: number
+  top_tenant: string | null
+  top_share_pct: number | null
+}
+
 export type Performance = {
   range: string
   minutes: number
@@ -116,6 +143,9 @@ export type Performance = {
   latency: Latency
   by_queue: PerfRow[]
   by_type: PerfRow[]
+  by_tenant?: TenantPerfRow[]
+  tenant_series?: TenantSeries[]
+  fairness?: FairnessSummary
 }
 
 export type QueueList = { runtime: string; priority?: number; tenant?: string; ready: number; desc?: string }

@@ -4,7 +4,7 @@ import { useTheme } from '@mui/material/styles'
 import { LineChart } from '@mui/x-charts/LineChart'
 import { BarChart } from '@mui/x-charts/BarChart'
 import { SparkLineChart } from '@mui/x-charts/SparkLineChart'
-import type { PerfPoint, Latency } from '../api/client'
+import type { PerfPoint, Latency, TenantPerfRow, TenantSeries } from '../api/client'
 import { fmtClock, fmtDuration, fmtNum } from '../lib/format'
 
 function Empty({ height, message }: { height: number; message: string }) {
@@ -100,5 +100,89 @@ export function MiniSpark({ data, tone = 'primary', width = 120 }: { data: numbe
     <Box sx={{ width }}>
       <SparkLineChart data={data} height={28} curve="natural" area color={theme.palette[tone].main} />
     </Box>
+  )
+}
+
+const TENANT_PALETTE = [
+  '#2563eb', '#16a34a', '#ea580c', '#9333ea',
+  '#0891b2', '#db2777', '#ca8a04', '#4f46e5', '#64748b',
+]
+
+/** Stacked area chart of per-tenant throughput over time. */
+export function TenantThroughputChart({
+  series,
+  tenantSeries,
+  bucketSec,
+  height = 260,
+}: {
+  series: PerfPoint[]
+  tenantSeries: TenantSeries[]
+  bucketSec: number
+  height?: number
+}) {
+  const has = tenantSeries.some((ts) => ts.data.some((v) => v > 0))
+  if (!has) return <Empty height={height} message="No tenant-scoped jobs executed in this window yet." />
+  const x = series.map((p) => new Date(p.t_ms))
+  const per = bucketSec > 60 ? ` / ${fmtDuration(bucketSec * 1000)}` : ' / min'
+  return (
+    <LineChart
+      height={height}
+      margin={{ left: 8, right: 16, top: 16, bottom: 8 }}
+      xAxis={[{ data: x, scaleType: 'time', valueFormatter: (d: Date) => fmtClock(d.getTime()), tickNumber: 6 }]}
+      yAxis={[{ width: 52, valueFormatter: (v: number | null) => fmtNum(v ?? 0) }]}
+      series={tenantSeries.map((ts, idx) => ({
+        id: `tnt-${idx}`,
+        label: ts.name,
+        data: ts.data,
+        area: true,
+        stack: 'tenants',
+        showMark: false,
+        curve: 'monotoneX' as const,
+        color: TENANT_PALETTE[idx % TENANT_PALETTE.length],
+        valueFormatter: (v: number | null) => `${fmtNum(v ?? 0)}${per}`,
+      }))}
+      grid={{ horizontal: true }}
+      sx={{ '& .MuiAreaElement-root': { fillOpacity: 0.35 } }}
+    />
+  )
+}
+
+/** Grouped bar chart comparing Actual Throughput Share %, CPU Time Share %, and Expected WFQ Share %. */
+export function TenantFairShareChart({ rows, height = 260 }: { rows: TenantPerfRow[]; height?: number }) {
+  const theme = useTheme()
+  const active = rows.filter((r) => r.name !== '_other' && r.executed > 0).slice(0, 10)
+  if (!active.length) return <Empty height={height} message="No active tenants to compare fairness." />
+  return (
+    <BarChart
+      height={height}
+      margin={{ left: 8, right: 8, top: 16, bottom: 8 }}
+      xAxis={[{ data: active.map((r) => r.name), scaleType: 'band', tickLabelStyle: { fontSize: 11 } }]}
+      yAxis={[{ width: 48, valueFormatter: (v: number | null) => `${v ?? 0}%` }]}
+      series={[
+        {
+          id: 'actual',
+          label: 'Actual throughput %',
+          data: active.map((r) => r.share_pct),
+          color: theme.palette.primary.main,
+          valueFormatter: (v: number | null) => `${(v ?? 0).toFixed(1)}%`,
+        },
+        {
+          id: 'cpu',
+          label: 'CPU time %',
+          data: active.map((r) => r.cpu_share_pct),
+          color: theme.palette.info.main,
+          valueFormatter: (v: number | null) => `${(v ?? 0).toFixed(1)}%`,
+        },
+        {
+          id: 'expected',
+          label: 'Expected WFQ %',
+          data: active.map((r) => r.expected_share_pct ?? 0),
+          color: theme.palette.success.main,
+          valueFormatter: (v: number | null) => `${(v ?? 0).toFixed(1)}%`,
+        },
+      ]}
+      borderRadius={4}
+      grid={{ horizontal: true }}
+    />
   )
 }

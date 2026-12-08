@@ -237,8 +237,11 @@ module KBatch
         hist = Hash.new(0)
         by_queue = Hash.new { |h, k| h[k] = Hash.new(0) }
         by_type = Hash.new { |h, k| h[k] = Hash.new(0) }
-        q_series = Hash.new { |h, k| h[k] = Array.new((mins.size.to_f / step).ceil, 0) }
-        t_series = Hash.new { |h, k| h[k] = Array.new((mins.size.to_f / step).ceil, 0) }
+        by_tenant = Hash.new { |h, k| h[k] = Hash.new(0) }
+        bucket_count = (mins.size.to_f / step).ceil
+        q_series = Hash.new { |h, k| h[k] = Array.new(bucket_count, 0) }
+        t_series = Hash.new { |h, k| h[k] = Array.new(bucket_count, 0) }
+        tn_series = Hash.new { |h, k| h[k] = Array.new(bucket_count, 0) }
         series = []
 
         mins.each_slice(step).with_index do |slice, si|
@@ -255,6 +258,10 @@ module KBatch
                 t, metric = split_metric(f)
                 by_type[t][metric] += n
                 t_series[t][si] += n if %w[ok retry dlt].include?(metric)
+              elsif f.start_with?("tn:")
+                tn, metric = split_metric(f, 3)
+                by_tenant[tn][metric] += n
+                tn_series[tn][si] += n if %w[ok retry dlt].include?(metric)
               elsif f.start_with?("h:")
                 hist[f.delete_prefix("h:")] += n
               else
@@ -273,6 +280,7 @@ module KBatch
         end
 
         executed = totals["ok"] + totals["retry"] + totals["dlt"] - totals["dlt_ext"]
+        tenant_perf, tenant_series, fairness = build_tenant_fairness(by_tenant, tn_series, minutes, bucket_count)
         {
           range: range, minutes: minutes, bucket_sec: step * 60,
           series: series,
@@ -284,7 +292,10 @@ module KBatch
           ),
           latency: latency(hist),
           by_queue: perf_rows(by_queue, q_series, minutes),
-          by_type: perf_rows(by_type, t_series, minutes)
+          by_type: perf_rows(by_type, t_series, minutes),
+          by_tenant: tenant_perf,
+          tenant_series: tenant_series,
+          fairness: fairness
         }
       end
 
@@ -448,10 +459,79 @@ module KBatch
         }
       end
 
-      def split_metric(field)
-        body = field[2..]
+      def split_metric(field, prefix_len = 2)
+        body = field[prefix_len..]
         i = body.rindex(":")
         [body[0...i], body[(i + 1)..]]
+      end
+
+      def build_tenant_fairness(by_tenant, tn_series, minutes, bucket_count)
+        snap_raw = redis { |r| r.get(Keys::KEY_VIEW_TENANTS) }
+        snap = parse(snap_raw) || {}
+        weights = snap["weights"] || {}
+        caps = snap["caps"] || {}
+        paused_set = Array(snap["paused"]).to_h { |t| [t, true] }
+        live_by_t = Array(snap["tenants"]).to_h { |t| [t["tenant_id"], t] }
+
+        rows = perf_rows(by_tenant, tn_series, minutes)
+        total_exec = rows.sum { |r| r["executed"] }
+        total_cpu = rows.sum { |r| by_tenant[r["name"]]["dur"].to_i }
+
+        active_rows = rows.reject { |r| r["name"] == "_other" || r["executed"].zero? }
+        total_weight = active_rows.sum { |r| w = weights[r["name"]].to_f; w.positive? ? w : 1.0 }
+
+        rows.each do |r|
+          name = r["name"]
+          w = weights[name].to_f
+          w = 1.0 unless w.positive?
+          cpu_ms = by_tenant[name]["dur"].to_i
+          live = live_by_t[name] || {}
+          r["weight"] = name == "_other" ? nil : w
+          r["cap"] = caps[name] ? caps[name].to_i : nil
+          r["paused"] = paused_set[name] == true
+          r["ready"] = live["ready"].to_i
+          r["inflight"] = live["inflight"].to_i
+          r["cpu_ms"] = cpu_ms
+          r["share_pct"] = total_exec.positive? ? ((r["executed"].to_f / total_exec) * 100.0).round(2) : 0.0
+          r["expected_share_pct"] = (name != "_other" && total_weight.positive? && r["executed"].positive?) ? ((w / total_weight) * 100.0).round(2) : nil
+          r["cpu_share_pct"] = total_cpu.positive? ? ((cpu_ms.to_f / total_cpu) * 100.0).round(2) : 0.0
+        end
+
+        jain = lambda do |vals|
+          return nil if vals.empty?
+          sum = vals.sum
+          sum_sq = vals.sum { |v| v * v }
+          return 1.0 if sum_sq.zero?
+          ((sum * sum) / (vals.size * sum_sq)).round(4)
+        end
+
+        norm_exec = active_rows.map { |r| r["executed"].to_f / r["weight"] }
+        norm_cpu = active_rows.select { |r| r["cpu_ms"].positive? }.map { |r| r["cpu_ms"].to_f / r["weight"] }
+
+        top_limit = 8
+        top_names = rows.reject { |r| r["name"] == "_other" }.first(top_limit).map { |r| r["name"] }
+        tenant_series = top_names.map { |name| { "name" => name, "data" => tn_series[name] } }
+        other_names = rows.map { |r| r["name"] } - top_names
+        if other_names.any?
+          other_data = Array.new(bucket_count, 0)
+          other_names.each do |name|
+            tn_series[name].each_with_index { |v, idx| other_data[idx] += v }
+          end
+          tenant_series << { "name" => "other (#{other_names.size})", "data" => other_data } if other_data.any?(&:positive?)
+        end
+
+        top_row = active_rows.first
+        fairness = {
+          "jain_throughput" => jain.call(norm_exec),
+          "jain_cpu" => jain.call(norm_cpu),
+          "active_tenants" => active_rows.size,
+          "total_tenant_jobs" => total_exec,
+          "paused_tenants" => paused_set.size,
+          "top_tenant" => top_row ? top_row["name"] : nil,
+          "top_share_pct" => top_row ? top_row["share_pct"] : nil
+        }
+
+        [rows, tenant_series, fairness]
       end
 
       def perf_rows(map, series, minutes)

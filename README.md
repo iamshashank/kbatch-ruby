@@ -73,6 +73,10 @@ Traditional Redis-backed job queues store every waiting, delayed, and retrying j
 
 ## 2. Installation & Rails Setup
 
+### Prerequisites & 60-Second Local Start
+- **Ruby 3.2+**, **Apache Kafka 3.x+**, **Redis 7.0+** (`maxmemory-policy noeviction`), and at least one running **`kbatch control`** daemon (from `kbatch-go`).
+- **Try everything in Docker:** Run `make up` in `kbatch-demo` and open **`http://localhost:3001/kbatch`** (Console) and **`http://localhost:3001`** (interactive demo triggers).
+
 Add `kbatch` to your `Gemfile`:
 
 ```ruby

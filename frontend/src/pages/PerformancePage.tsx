@@ -22,12 +22,17 @@ import TimerOutlinedIcon from '@mui/icons-material/TimerOutlined'
 import ReplayRoundedIcon from '@mui/icons-material/ReplayRounded'
 import CloudDownloadOutlinedIcon from '@mui/icons-material/CloudDownloadOutlined'
 import ReportGmailerrorredRoundedIcon from '@mui/icons-material/ReportGmailerrorredRounded'
-import type { Performance, PerfRow } from '../api/client'
+import Chip from '@mui/material/Chip'
+import BalanceRoundedIcon from '@mui/icons-material/BalanceRounded'
+import GroupsRoundedIcon from '@mui/icons-material/GroupsRounded'
+import MemoryRoundedIcon from '@mui/icons-material/MemoryRounded'
+import PieChartOutlineRoundedIcon from '@mui/icons-material/PieChartOutlineRounded'
+import type { Performance, PerfRow, TenantPerfRow } from '../api/client'
 import { usePoll } from '../hooks/live'
 import { fmtDuration, fmtNum, fmtPct } from '../lib/format'
 import { PageHeader } from '../components/PageHeader'
 import { StatTile } from '../components/StatTile'
-import { LatencyChart, LatencyHistogram, MiniSpark, ThroughputChart } from '../components/Charts'
+import { LatencyChart, LatencyHistogram, MiniSpark, TenantFairShareChart, TenantThroughputChart, ThroughputChart } from '../components/Charts'
 import { ErrorBanner } from '../components/Common'
 import { LoadingBlock } from '../components/LoadingBlock'
 import { monoSx } from '../components/MonoLink'
@@ -81,6 +86,76 @@ function PerfTable({ rows, label }: { rows: PerfRow[]; label: string }) {
               <TableCell align="right" sx={{ color: r.dlt ? 'error.main' : undefined }}>
                 {fmtNum(r.dlt)}
               </TableCell>
+              <TableCell align="right" sx={{ color: r.error_rate > 0.05 ? 'error.main' : undefined }}>
+                {fmtPct(r.error_rate)}
+              </TableCell>
+              <TableCell align="right">{fmtDuration(r.avg_ms)}</TableCell>
+              <TableCell>
+                <MiniSpark data={r.spark} tone={r.error_rate > 0.05 ? 'error' : 'primary'} />
+              </TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    </TableContainer>
+  )
+}
+
+function TenantPerfTable({ rows }: { rows: TenantPerfRow[] }) {
+  const max = Math.max(1, ...rows.map((r) => r.executed))
+  if (!rows.length) {
+    return (
+      <Typography variant="body2" color="text.secondary" sx={{ p: 3, textAlign: 'center' }}>
+        No tenant-scoped executions in this window.
+      </Typography>
+    )
+  }
+  return (
+    <TableContainer>
+      <Table size="small">
+        <TableHead>
+          <TableRow>
+            <TableCell>Tenant</TableCell>
+            <TableCell align="right">Weight</TableCell>
+            <TableCell align="right">Cap</TableCell>
+            <TableCell sx={{ width: 180 }}>Executed</TableCell>
+            <TableCell align="right">Per min</TableCell>
+            <TableCell align="right">Actual / Expected %</TableCell>
+            <TableCell align="right">CPU share</TableCell>
+            <TableCell align="right">Error rate</TableCell>
+            <TableCell align="right">Avg time</TableCell>
+            <TableCell>Trend</TableCell>
+          </TableRow>
+        </TableHead>
+        <TableBody>
+          {rows.map((r) => (
+            <TableRow key={r.name} hover>
+              <TableCell sx={{ ...monoSx, maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis' }} title={r.name}>
+                <Stack direction="row" spacing={0.75} sx={{ alignItems: 'center' }}>
+                  <span>{r.name}</span>
+                  {r.paused ? <Chip label="paused" size="small" color="warning" variant="outlined" sx={{ height: 18, fontSize: 10 }} /> : null}
+                </Stack>
+              </TableCell>
+              <TableCell align="right">{r.weight != null ? `${r.weight}x` : '—'}</TableCell>
+              <TableCell align="right">{r.cap != null ? fmtNum(r.cap) : '—'}</TableCell>
+              <TableCell>
+                <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+                  <LinearProgress variant="determinate" value={(r.executed / max) * 100} sx={{ flex: 1, height: 6, borderRadius: 3 }} />
+                  <Typography variant="body2" sx={{ minWidth: 52, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
+                    {fmtNum(r.executed)}
+                  </Typography>
+                </Stack>
+              </TableCell>
+              <TableCell align="right">{r.per_min.toFixed(r.per_min < 10 ? 2 : 0)}</TableCell>
+              <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                {r.share_pct.toFixed(1)}%
+                {r.expected_share_pct != null ? (
+                  <Typography component="span" variant="caption" color="text.secondary">
+                    {' '}/ {r.expected_share_pct.toFixed(1)}%
+                  </Typography>
+                ) : null}
+              </TableCell>
+              <TableCell align="right">{r.cpu_share_pct.toFixed(1)}%</TableCell>
               <TableCell align="right" sx={{ color: r.error_rate > 0.05 ? 'error.main' : undefined }}>
                 {fmtPct(r.error_rate)}
               </TableCell>
@@ -188,12 +263,89 @@ export function PerformancePage() {
             </Grid>
           </Grid>
 
+          <Grid container spacing={2} sx={{ mb: 2 }}>
+            <Grid size={12}>
+              <Typography variant="h6" sx={{ mt: 1 }}>
+                Fairness &amp; Tenant Throughput
+              </Typography>
+              <Typography variant="body2" color="text.secondary">
+                Weighted Fair Queuing (WFQ) distribution across tenants. Jain&apos;s Fairness Index measures how closely actual weighted share matches configured tenant weights (100% = perfectly fair).
+              </Typography>
+            </Grid>
+            <Grid size={{ xs: 12, sm: 6, md: 3 }}>
+              <StatTile
+                label="Throughput fairness (Jain)"
+                value={data.fairness?.jain_throughput != null ? fmtPct(data.fairness.jain_throughput) : '—'}
+                caption="Weight-normalized execution fairness"
+                icon={<BalanceRoundedIcon />}
+                tone={data.fairness?.jain_throughput != null && data.fairness.jain_throughput < 0.7 ? 'warning' : 'success'}
+              />
+            </Grid>
+            <Grid size={{ xs: 12, sm: 6, md: 3 }}>
+              <StatTile
+                label="CPU time fairness (Jain)"
+                value={data.fairness?.jain_cpu != null ? fmtPct(data.fairness.jain_cpu) : '—'}
+                caption="Weight-normalized worker time fairness"
+                icon={<MemoryRoundedIcon />}
+                tone="info"
+              />
+            </Grid>
+            <Grid size={{ xs: 12, sm: 6, md: 3 }}>
+              <StatTile
+                label="Active tenants"
+                value={fmtNum(data.fairness?.active_tenants ?? 0)}
+                caption={`${fmtNum(data.fairness?.paused_tenants ?? 0)} paused · ${fmtNum(data.fairness?.total_tenant_jobs ?? 0)} tenant jobs`}
+                icon={<GroupsRoundedIcon />}
+                tone="secondary"
+              />
+            </Grid>
+            <Grid size={{ xs: 12, sm: 6, md: 3 }}>
+              <StatTile
+                label="Top tenant share"
+                value={data.fairness?.top_share_pct != null ? `${data.fairness.top_share_pct.toFixed(1)}%` : '—'}
+                caption={data.fairness?.top_tenant ? `Busiest: ${data.fairness.top_tenant}` : 'No tenant traffic'}
+                icon={<PieChartOutlineRoundedIcon />}
+              />
+            </Grid>
+            <Grid size={{ xs: 12, md: 7 }}>
+              <Card variant="outlined" sx={{ height: '100%' }}>
+                <CardHeader
+                  title="Throughput per tenant"
+                  subheader={`Top tenants · bucket size ${fmtDuration(data.bucket_sec * 1000)}`}
+                  slotProps={{ title: { variant: 'h6' } }}
+                />
+                <CardContent sx={{ pt: 0 }}>
+                  <TenantThroughputChart series={data.series} tenantSeries={data.tenant_series ?? []} bucketSec={data.bucket_sec} height={260} />
+                </CardContent>
+              </Card>
+            </Grid>
+            <Grid size={{ xs: 12, md: 5 }}>
+              <Card variant="outlined" sx={{ height: '100%' }}>
+                <CardHeader
+                  title="Actual vs expected fair share"
+                  subheader="Throughput % & CPU time % vs WFQ weight share %"
+                  slotProps={{ title: { variant: 'h6' } }}
+                />
+                <CardContent sx={{ pt: 0 }}>
+                  <TenantFairShareChart rows={data.by_tenant ?? []} height={260} />
+                </CardContent>
+              </Card>
+            </Grid>
+          </Grid>
+
           <Card variant="outlined">
             <Tabs value={tab} onChange={(_, v) => setTab(v)} sx={{ px: 2, borderBottom: 1, borderColor: 'divider' }}>
               <Tab label={`By job type (${data.by_type.length})`} />
               <Tab label={`By queue (${data.by_queue.length})`} />
+              <Tab label={`By tenant (${(data.by_tenant ?? []).length})`} />
             </Tabs>
-            {tab === 0 ? <PerfTable rows={data.by_type} label="Job type" /> : <PerfTable rows={data.by_queue} label="Queue" />}
+            {tab === 0 ? (
+              <PerfTable rows={data.by_type} label="Job type" />
+            ) : tab === 1 ? (
+              <PerfTable rows={data.by_queue} label="Queue" />
+            ) : (
+              <TenantPerfTable rows={data.by_tenant ?? []} />
+            )}
           </Card>
         </>
       )}
