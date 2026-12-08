@@ -30,4 +30,13 @@ Gem::Specification.new do |spec|
 
   spec.add_development_dependency "rspec", "~> 3.0"
   spec.add_development_dependency "rack-test", ">= 2.0"
+
+  spec.post_install_message = <<~MSG
+    KBatch v2 installed! Before deploying to production, verify:
+      1. Redis 7+ is configured with `maxmemory-policy noeviction`.
+      2. `KBATCH_FAIR_PARTITIONS` (default: 128) is set sufficiently high on `kbatch control`
+         before first topic creation — Kafka fair-lane head-of-line isolation is capped at
+         the fair topic partition count (128 parallel tenants by default).
+      3. Set `KBATCH_ENCRYPTION_KEYS` if encrypting sensitive job arguments at rest.
+  MSG
 end

@@ -75,6 +75,7 @@ Traditional Redis-backed job queues store every waiting, delayed, and retrying j
 
 ### Prerequisites & 60-Second Local Start
 - **Ruby 3.2+**, **Apache Kafka 3.x+**, **Redis 7.0+** (`maxmemory-policy noeviction`), and at least one running **`kbatch control`** daemon (from `kbatch-go`).
+- **Multi-Tenant Fairness Partition Cap:** By default, `kbatch control` provisions `kbatch.fair.time` and `kbatch.fair.throughput` with **128 partitions** (`KBATCH_FAIR_PARTITIONS=128`), which caps head-of-line-isolated parallel fair tenants at **128** on Kafka. Set `KBATCH_FAIR_PARTITIONS` higher (e.g. `256` or `512`) *before* first topic creation if you expect more concurrent heavy tenants. Both Go (`StickyKeyPartitioner` / Murmur2) and Ruby (`murmur2_random`) hash `tenant_id` with identical Kafka Murmur2 so both runtimes always route the same tenant to the same partition.
 - **Try everything in Docker:** Run `make up` in `kbatch-demo` and open **`http://localhost:3001/kbatch`** (Console) and **`http://localhost:3001`** (interactive demo triggers).
 
 Add `kbatch` to your `Gemfile`:
