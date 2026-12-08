@@ -22,6 +22,70 @@ module KBatch
   #    and every executed ops command is recorded in the kb:audit log with the operator identity
   #    from KBatch.config.web_actor.
   class Web
+    # Live-tunable Tier 2 cluster parameters stored in kb:cfg:cluster and hot-reloaded by Go control pods.
+    CLUSTER_CONFIG_SCHEMA = [
+      {
+        key: "default_plain_window",
+        label: "Plain Queue Ready Window",
+        unit: "jobs / queue",
+        type: "int",
+        min: 100,
+        max: 100_000,
+        default: 5000,
+        pod_field: "plain_window",
+        startup_field: "startup_plain_window",
+        description: "Max ready jobs buffered in Redis per plain queue before Kafka feeder backpressure pauses the partition."
+      },
+      {
+        key: "default_tenant_window",
+        label: "Fair Tenant Ready Window",
+        unit: "jobs / tenant",
+        type: "int",
+        min: 10,
+        max: 20_000,
+        default: 500,
+        pod_field: "tenant_window",
+        startup_field: "startup_tenant_window",
+        description: "Max ready jobs buffered in Redis per active WFQ tenant."
+      },
+      {
+        key: "default_delayed_window",
+        label: "Delayed Precision Window",
+        unit: "pointers",
+        type: "int",
+        min: 1000,
+        max: 500_000,
+        default: 50_000,
+        pod_field: "delayed_window",
+        startup_field: "startup_delayed_window",
+        description: "Max near-horizon pointers in kb:sched:pending before delayed Kafka ingestion pauses."
+      },
+      {
+        key: "max_redis_memory_ratio",
+        label: "Redis RAM Circuit Breaker",
+        unit: "ratio (0.10–0.95)",
+        type: "float",
+        min: 0.10,
+        max: 0.95,
+        default: 0.80,
+        pod_field: "max_redis_memory_ratio",
+        startup_field: "startup_mem_ratio",
+        description: "Pauses Kafka-to-Redis ingestion when Redis used_memory / maxmemory exceeds this ratio (4% hysteresis)."
+      },
+      {
+        key: "poll_batch_max",
+        label: "Feeder Kafka Poll Batch",
+        unit: "records / poll",
+        type: "int",
+        min: 10,
+        max: 5000,
+        default: 500,
+        pod_field: "poll_batch_max",
+        startup_field: "startup_poll_batch_max",
+        description: "Max Kafka records pulled per feeder poll cycle."
+      }
+    ].freeze
+
     # Mutating requests must carry this header. Browsers cannot attach custom headers cross-origin
     # without a CORS preflight, so this blocks CSRF from forms / simple requests.
     CSRF_HEADER = "HTTP_X_KBATCH_REQUEST"
@@ -100,7 +164,64 @@ module KBatch
 
       when ["GET", "/api/config"]
         d = fetch_dashboard
-        json_response(200, d.slice(:queues, :paused_queues, :cron_specs, :cron_states, :tenant_guard, :handlers, :tenants))
+        procs = queries.processes
+        hlth = queries.health
+        overrides = with_redis { |r| r.hgetall(Keys::KEY_CFG_CLUSTER) } || {}
+        cfg = KBatch.config
+        enc_ids = cfg.arg_crypt ? cfg.arg_crypt.key_ids : []
+        json_response(200, d.slice(:queues, :paused_queues, :cron_specs, :cron_states, :tenant_guard, :handlers, :tenants).merge(
+          cluster_overrides: overrides,
+          cluster_schema: CLUSTER_CONFIG_SCHEMA,
+          control_pods: procs[:control_pods],
+          workers: procs[:workers],
+          redis: hlth[:redis],
+          ruby_config: {
+            service_name: cfg.service_name,
+            env: cfg.env,
+            brokers: cfg.brokers,
+            redis_pool_size: cfg.redis_pool_size,
+            rate_limit_redis_configured: !cfg.rate_limit_redis_url.to_s.empty?,
+            encryption_key_ids: enc_ids,
+            spill_to_redis: cfg.spill_to_redis,
+            max_spill_size: cfg.max_spill_size,
+            global_fair_budget: cfg.global_fair_budget,
+            lease_ttl_sec: cfg.lease_ttl_sec
+          }
+        ))
+
+      when ["POST", "/api/config/cluster"]
+        body = parse_body(req)
+        key = body["key"].to_s.strip
+        spec = CLUSTER_CONFIG_SCHEMA.find { |s| s[:key] == key }
+        return json_response(422, { error: "unknown cluster parameter: #{key}" }) unless spec
+
+        reset = !!body["reset"]
+        if reset
+          with_redis do |r|
+            r.pipelined do |pipe|
+              pipe.hdel(Keys::KEY_CFG_CLUSTER, key)
+              pipe.publish(Keys::CHANNEL_CONFIG_CHANGED, "cluster_config")
+            end
+          end
+          audit!(env, "cluster_config_reset", { "key" => key })
+          return json_response(200, { ok: true, key: key, reset: true })
+        end
+
+        raw_val = body["value"]
+        num = spec[:type] == "float" ? Float(raw_val) : Integer(raw_val)
+        if num < spec[:min] || num > spec[:max]
+          return json_response(422, { error: "#{key} must be between #{spec[:min]} and #{spec[:max]}" })
+        end
+
+        val_str = spec[:type] == "float" ? num.round(4).to_s : num.to_s
+        with_redis do |r|
+          r.pipelined do |pipe|
+            pipe.hset(Keys::KEY_CFG_CLUSTER, key, val_str)
+            pipe.publish(Keys::CHANNEL_CONFIG_CHANGED, "cluster_config")
+          end
+        end
+        audit!(env, "cluster_config_set", { "key" => key, "value" => val_str })
+        json_response(200, { ok: true, key: key, value: val_str, reset: false })
 
       when ["GET", "/api/dashboard"]
         json_response(200, fetch_dashboard)

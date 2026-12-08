@@ -21,6 +21,7 @@ import { ProcessesPage } from './pages/ProcessesPage'
 import { KafkaPage } from './pages/KafkaPage'
 import { HealthPage } from './pages/HealthPage'
 import { TenantsPage } from './pages/TenantsPage'
+import { ConfigPage } from './pages/ConfigPage'
 import { AuditPage } from './pages/AuditPage'
 import { NotFoundPage } from './pages/NotFoundPage'
 
@@ -57,6 +58,7 @@ export default function App() {
                 <Route path="kafka" element={<KafkaPage />} />
                 <Route path="health" element={<HealthPage />} />
                 <Route path="tenants" element={<TenantsPage />} />
+                <Route path="config" element={<ConfigPage />} />
                 <Route path="audit" element={<AuditPage />} />
                 <Route path="*" element={<NotFoundPage />} />
               </Route>

@@ -35,6 +35,7 @@ import DnsOutlinedIcon from '@mui/icons-material/DnsOutlined'
 import StreamOutlinedIcon from '@mui/icons-material/StreamOutlined'
 import MonitorHeartOutlinedIcon from '@mui/icons-material/MonitorHeartOutlined'
 import BalanceOutlinedIcon from '@mui/icons-material/BalanceOutlined'
+import TuneOutlinedIcon from '@mui/icons-material/TuneOutlined'
 import HistoryOutlinedIcon from '@mui/icons-material/HistoryOutlined'
 import FiberManualRecordIcon from '@mui/icons-material/FiberManualRecord'
 import DarkModeOutlinedIcon from '@mui/icons-material/DarkModeOutlined'
@@ -86,6 +87,7 @@ const NAV: { title: string; items: NavItem[] }[] = [
         },
       },
       { to: '/tenants', label: 'Tenants & fairness', icon: <BalanceOutlinedIcon /> },
+      { to: '/config', label: 'Config', icon: <TuneOutlinedIcon /> },
       { to: '/audit', label: 'Audit log', icon: <HistoryOutlinedIcon /> },
     ],
   },

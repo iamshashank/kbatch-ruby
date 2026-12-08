@@ -31,6 +31,10 @@ module KBatch
 
     attr_reader :current
 
+    def key_ids
+      @keys.keys
+    end
+
     def self.from_env(env = ENV)
       spec = env[ENV_KEYS].to_s
       spec.strip.empty? ? nil : parse(spec)
