@@ -35,7 +35,9 @@ module KBatch
   end
 
   class Configuration
-    attr_accessor :brokers, :redis_url, :redis_pool_size, :service_name, :env,
+    attr_accessor :brokers, :redis_url, :redis_pool_size,
+                  :rate_limit_redis_url, :rate_limit_redis_pool_size,
+                  :service_name, :env,
                   :concurrency, :workers, :prefetch, :queues, :lease_ttl_sec,
                   :global_fair_budget, :web_auth, :web_actor,
                   :drain_timeout_sec, :spill_to_redis, :max_spill_size, :arg_crypt
@@ -51,6 +53,10 @@ module KBatch
       @brokers = ["localhost:9092"] if @brokers.empty?
       @redis_url = ENV.fetch("KBATCH_REDIS_URL", "redis://localhost:6379/0")
       @redis_pool_size = Integer(ENV.fetch("KBATCH_REDIS_POOL", "20"))
+      # Optional dedicated Redis for KBatch::RateLimit (offloads rate_limit.lua from the core Redis
+      # primary at 50M+ jobs/hr). Nil/empty reuses @redis_url with zero extra connections.
+      @rate_limit_redis_url = ENV["KBATCH_RATE_LIMIT_REDIS_URL"]
+      @rate_limit_redis_pool_size = Integer(ENV.fetch("KBATCH_RATE_LIMIT_REDIS_POOL", @redis_pool_size.to_s))
       @service_name = ENV["KBATCH_SERVICE_NAME"]
       @env = ENV["KBATCH_ENV"] || ENV["RAILS_ENV"] || "production"
       @concurrency = Integer(ENV.fetch("KBATCH_CONCURRENCY", "4"))

@@ -9,14 +9,26 @@ module KBatch
   class Client
     MAX_SCHEDULE_HORIZON_SEC = 14 * 86_400
 
-    attr_reader :redis_pool, :watcher, :telemetry
+    attr_reader :redis_pool, :rate_limit_redis_pool, :watcher, :telemetry
 
-    def initialize(config: KBatch.config, producer: nil, redis_pool: nil, watcher: nil, telemetry: nil)
+    def initialize(config: KBatch.config, producer: nil, redis_pool: nil, rate_limit_redis_pool: nil, watcher: nil, telemetry: nil)
       @config = config
       @producer = producer
       @prod_mutex = Mutex.new
       @redis_pool = redis_pool || ConnectionPool.new(size: config.redis_pool_size, timeout: 5) do
         Redis.new(url: config.redis_url)
+      end
+      @owns_rl_pool = false
+      if rate_limit_redis_pool
+        @rate_limit_redis_pool = rate_limit_redis_pool
+      elsif config.rate_limit_redis_url && !config.rate_limit_redis_url.to_s.strip.empty?
+        rl_url = config.rate_limit_redis_url.to_s.strip
+        @rate_limit_redis_pool = ConnectionPool.new(size: config.rate_limit_redis_pool_size, timeout: 5) do
+          Redis.new(url: rl_url)
+        end
+        @owns_rl_pool = true
+      else
+        @rate_limit_redis_pool = @redis_pool
       end
       @telemetry = telemetry || Telemetry.new(service_name: config.service_name, env: config.env)
       @watcher = watcher || RuntimeWatcher.new(@redis_pool, redis_url: config.redis_url)
@@ -236,6 +248,9 @@ module KBatch
 
     def close
       @watcher&.stop
+      if @owns_rl_pool && @rate_limit_redis_pool
+        @rate_limit_redis_pool.shutdown { |r| r.close rescue nil } rescue nil
+      end
       @prod_mutex.synchronize do
         @producer&.close
         @producer = nil

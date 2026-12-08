@@ -101,7 +101,7 @@ module KBatch
       private
 
       def pool
-        @redis_pool || KBatch.client.redis_pool
+        @redis_pool || KBatch.client.rate_limit_redis_pool
       end
 
       def key
@@ -150,7 +150,7 @@ module KBatch
 
     # Clears a limiter's active leases/counters across concurrent, window, and bucket modes.
     def reset!(name, redis_pool: nil)
-      p = redis_pool || KBatch.client.redis_pool
+      p = redis_pool || KBatch.client.rate_limit_redis_pool
       base = "#{KEY_PREFIX}#{name}"
       p.with do |r|
         keys = [base]

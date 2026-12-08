@@ -470,5 +470,35 @@ RSpec.describe "KBatch v2 production features" do
       expect(redis { |r| r.exists?(KBatch::Keys.batch_okbit_key(b.id)) }).to be(false)
       expect(redis { |r| r.exists?(KBatch::Keys.batch_failbit_key(b.id)) }).to be(false)
     end
+
+    it "routes KBatch::RateLimit to a dedicated rate_limit_redis_url when configured" do
+      # Without rate_limit_redis_url, Client reuses its core redis_pool.
+      expect(client.rate_limit_redis_pool).to equal(client.redis_pool)
+
+      # With rate_limit_redis_url pointing to a separate DB, kb:rl:* keys never touch core Redis.
+      rl_url = config.redis_url.sub(%r{/\d+\z}, "/14")
+      rl_cfg = KBatch::Configuration.new
+      rl_cfg.redis_url = config.redis_url
+      rl_cfg.rate_limit_redis_url = rl_url
+      rl_cfg.rate_limit_redis_pool_size = 4
+      split_client = KBatch::Client.new(config: rl_cfg, redis_pool: pool, watcher: watcher)
+      expect(split_client.rate_limit_redis_pool).not_to equal(split_client.redis_pool)
+
+      split_client.rate_limit_redis_pool.with(&:flushdb)
+      begin
+        allow(KBatch).to receive(:client).and_return(split_client)
+        lim = KBatch::RateLimit.window("dedicated-rl-test", 100, :minute)
+        5.times { lim.within {} }
+        expect(lim.info[:used]).to eq(5)
+        expect(split_client.rate_limit_redis_pool.with { |r| r.exists?("kb:rl:dedicated-rl-test") }).to be(true)
+        expect(redis { |r| r.exists?("kb:rl:dedicated-rl-test") }).to be(false)
+
+        lim.reset!
+        expect(split_client.rate_limit_redis_pool.with { |r| r.exists?("kb:rl:dedicated-rl-test") }).to be(false)
+      ensure
+        split_client.rate_limit_redis_pool.with(&:flushdb) rescue nil
+        split_client.close
+      end
+    end
   end
 end
