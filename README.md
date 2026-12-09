@@ -1,7 +1,7 @@
 # KBatch (`kbatch` Ruby Gem — v2)
 
-[![CI](https://github.com/y-shashank/kbatch-ruby/actions/workflows/ci.yml/badge.svg)](https://github.com/y-shashank/kbatch-ruby/actions/workflows/ci.yml)
-[![coverage](.github/badges/coverage.svg)](https://github.com/y-shashank/kbatch-ruby/actions/workflows/ci.yml)
+[![CI](https://github.com/iamshashank/kbatch-ruby/actions/workflows/ci.yml/badge.svg)](https://github.com/iamshashank/kbatch-ruby/actions/workflows/ci.yml)
+[![coverage](.github/badges/coverage.svg)](https://github.com/iamshashank/kbatch-ruby/actions/workflows/ci.yml)
 
 Production-grade distributed background job, workflow batch, and multi-tenant fair-queuing engine for Ruby & Rails—powered by **Apache Kafka** for durable, virtually unlimited backlog storage and **Redis 7+** strictly for bounded dispatch windows, atomic leases, and compact bitmaps. 100% wire-, batch-, uniqueness-, encryption-, and rate-limit-compatible with [`kbatch-go`](../kbatch-go).
 
