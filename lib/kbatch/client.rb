@@ -240,10 +240,10 @@ module KBatch
     def resolve_topic(env, now_ms = (Time.now.to_f * 1000).to_i)
       return Keys.route_delayed_topic(env, now_ms) if env["run_at"].to_i > now_ms
 
-      ft = Keys.fair_topic(env["fair"])
+      ft = Keys.fair_topic(env["fair"], env["rt"])
       return ft if ft
 
-      Keys.jobs_topic(env["q"])
+      Keys.jobs_topic(env["q"], env["rt"])
     end
 
     def close

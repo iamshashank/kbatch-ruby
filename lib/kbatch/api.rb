@@ -475,18 +475,33 @@ module KBatch
       names = Set.new([Keys::DEFAULT_QUEUE])
       lists_by_q.each_key { |q| names << q }
       q_cfg.each_key { |q| names << q }
-      lag_by_topic.each_key { |t| names << t.delete_prefix(Keys::TOPIC_JOBS_PREFIX) if t.start_with?(Keys::TOPIC_JOBS_PREFIX) }
+      lag_by_topic.each_key { |t| names << Keys.queue_from_jobs_topic(t) if t.start_with?(Keys::TOPIC_JOBS_PREFIX) }
       sched_q.each_key { |q| names << q }
       busy_q.each_key { |q| names << q unless q.start_with?("fair:") }
       paused.each { |q| names << q unless q.start_with?("fair:") }
       q_stats.each_key { |q| names << q unless q.start_with?("fair:") }
+
+      merge_topics = lambda do |topic_names|
+        matched = topic_names.map { |tn| lag_by_topic[tn] }.compact
+        return {} if matched.empty?
+        first = matched.first
+        {
+          "topic" => matched.map { |t| t["topic"] }.compact.join(", "),
+          "partitions" => matched.sum { |t| t["partitions"].to_i },
+          "replication_factor" => first["replication_factor"],
+          "retention_ms" => first["retention_ms"],
+          "warnings" => matched.flat_map { |t| Array(t["warnings"]) }.uniq,
+          "lag" => matched.sum { |t| t["lag"].to_i },
+          "expired" => matched.sum { |t| t["expired"].to_i }
+        }
+      end
 
       out = {}
       names.each do |qname|
         next if only && only != qname
 
         lists = lists_by_q[qname]
-        topic = lag_by_topic[Keys.jobs_topic(qname)] || {}
+        topic = merge_topics.call([Keys.jobs_topic(qname, Keys::RUNTIME_GO), Keys.jobs_topic(qname, Keys::RUNTIME_RUBY), Keys.jobs_topic(qname)])
         snap = {
           name: qname,
           kind: "plain",
@@ -511,7 +526,7 @@ module KBatch
         next if only && only != fname
 
         tenants = fair_depths.select { |k, _| k.start_with?("#{lane}:") }
-        topic = lag_by_topic[Keys.fair_topic(lane)] || {}
+        topic = merge_topics.call([Keys.fair_topic(lane, Keys::RUNTIME_GO), Keys.fair_topic(lane, Keys::RUNTIME_RUBY), Keys.fair_topic(lane)])
         next if only.nil? && tenants.empty? && topic.empty? && busy_q[fname].to_i.zero? && !paused.include?(fname)
 
         lists = tenants.map do |k, n|

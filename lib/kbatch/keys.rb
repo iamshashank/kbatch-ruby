@@ -120,10 +120,10 @@ module KBatch
       if rem <= 0
         env.delete("run_at")
         env.delete("hop_at")
-        ft = fair_topic(env["fair"])
+        ft = fair_topic(env["fair"], env["rt"])
         return ft if ft
 
-        return jobs_topic(env["q"])
+        return jobs_topic(env["q"], env["rt"])
       end
 
       tiers = env["att"].to_i.positive? || env["rs"].to_i.positive? ? RETRY_TIERS : SCHED_TIERS
@@ -138,15 +138,34 @@ module KBatch
       TOPIC_DELAYED
     end
 
-    def jobs_topic(queue)
-      "#{TOPIC_JOBS_PREFIX}#{sanitize_name(queue)}"
+    def normalize_runtime(rt)
+      rt.to_s.strip.downcase == RUNTIME_RUBY ? RUNTIME_RUBY : RUNTIME_GO
     end
 
-    def fair_topic(lane)
-      case lane.to_s
-      when FAIR_TIME then TOPIC_FAIR_TIME
-      when FAIR_THROUGHPUT then TOPIC_FAIR_THROUGHPUT
-      end
+    def jobs_topic(queue, runtime = nil)
+      q = sanitize_name(queue)
+      return "#{TOPIC_JOBS_PREFIX}#{q}" if runtime.nil? || runtime.to_s.empty?
+
+      "#{TOPIC_JOBS_PREFIX}#{normalize_runtime(runtime)}.#{q}"
+    end
+
+    def fair_topic(lane, runtime = nil)
+      base = case lane.to_s
+             when FAIR_TIME then TOPIC_FAIR_TIME
+             when FAIR_THROUGHPUT then TOPIC_FAIR_THROUGHPUT
+             end
+      return nil if base.nil?
+      return base if runtime.nil? || runtime.to_s.empty?
+
+      "#{base}.#{normalize_runtime(runtime)}"
+    end
+
+    def queue_from_jobs_topic(topic)
+      rest = topic.delete_prefix(TOPIC_JOBS_PREFIX)
+      return rest.delete_prefix("#{RUNTIME_GO}.") if rest.start_with?("#{RUNTIME_GO}.")
+      return rest.delete_prefix("#{RUNTIME_RUBY}.") if rest.start_with?("#{RUNTIME_RUBY}.")
+
+      rest
     end
 
     def perf_minute_key(minute)
