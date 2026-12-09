@@ -45,6 +45,17 @@ export async function apiPost<T = { ok: boolean }>(path: string, body?: unknown)
   return data
 }
 
+export async function apiDelete<T = { ok: boolean }>(path: string): Promise<T> {
+  const res = await fetch(apiUrl(path), {
+    method: 'DELETE',
+    credentials: 'same-origin',
+    headers: { Accept: 'application/json', 'X-KBatch-Request': '1' },
+  })
+  const data = await parseJson<T & { error?: string }>(res)
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+  return data
+}
+
 export type OpsAck = { ok: boolean; command_id: string }
 export type OpsResult = { done: boolean; result: Record<string, unknown> | null }
 

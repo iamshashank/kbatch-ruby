@@ -94,8 +94,8 @@ RSpec.describe KBatch do
       client.enqueue_in(60, "segment.compute", { id: 3 })
 
       expect(captured.map { |m| m[:topic] }).to eq([
-        "kbatch.fair.time",
-        "kbatch.jobs.analytics",
+        "kbatch.fair.time.ruby",
+        "kbatch.jobs.go.analytics",
         "kbatch.delayed"
       ])
       expect(captured[0][:key]).to eq("acme")

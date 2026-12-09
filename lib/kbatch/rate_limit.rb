@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "json"
 require "securerandom"
 
 module KBatch
@@ -36,6 +37,59 @@ module KBatch
     KEY_PREFIX = "kb:rl:"
     MAX_RESCHEDULES = 20
     INTERVALS = { second: 1, minute: 60, hour: 3600, day: 86_400 }.freeze
+    CFG_CACHE_TTL_SEC = 2.0
+
+    @cfg_mu = Mutex.new
+    @cfg_synced_at = 0.0
+    @cfg_cluster_on = true
+    @cfg_rules = {}
+
+    class << self
+      def clear_config_cache!
+        @cfg_mu.synchronize do
+          @cfg_synced_at = 0.0
+          @cfg_cluster_on = true
+          @cfg_rules = {}
+        end
+      end
+
+      def cached_config(redis_pool)
+        now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        @cfg_mu.synchronize do
+          return [@cfg_cluster_on, @cfg_rules] if (now - @cfg_synced_at) < CFG_CACHE_TTL_SEC
+        end
+
+        cluster_on = true
+        rules = {}
+        begin
+          redis_pool.with do |r|
+            en_raw, raw_rules = r.pipelined do |pipe|
+              pipe.hget(Keys::KEY_CFG_CLUSTER, "rate_limiting_enabled")
+              pipe.hgetall(Keys::KEY_CFG_RATELIMITS)
+            end
+            if en_raw && %w[0 false off no].include?(en_raw.to_s.strip.downcase)
+              cluster_on = false
+            end
+            (raw_rules || {}).each do |k, v|
+              parsed = JSON.parse(v)
+              rules[k.to_s] = parsed if parsed.is_a?(Hash)
+            rescue JSON::ParserError
+              next
+            end
+          end
+        rescue StandardError
+          # Fail open to last known config / code defaults if config read fails
+          return @cfg_mu.synchronize { [@cfg_cluster_on, @cfg_rules] }
+        end
+
+        @cfg_mu.synchronize do
+          @cfg_synced_at = now
+          @cfg_cluster_on = cluster_on
+          @cfg_rules = rules
+          [@cfg_cluster_on, @cfg_rules]
+        end
+      end
+    end
 
     class Limiter
       attr_reader :name, :kind, :limit, :span_ms
@@ -49,28 +103,35 @@ module KBatch
       end
 
       # Runs the block if admitted, otherwise raises OverLimitError.
+      # When rate limiting is disabled globally (KBatch.config.rate_limiting_enabled == false
+      # or kb:cfg:cluster["rate_limiting_enabled"] == "false") or for this limiter in
+      # kb:cfg:ratelimits, yields immediately with zero Lua execution.
       def within
+        active, eff_kind, eff_limit, eff_span_ms = effective_rule
+        return yield unless active
+
         token = SecureRandom.uuid
-        ok, wait_ms = acquire(token)
-        raise OverLimitError.new(@name, wait_ms / 1000.0, poll: @kind == :concurrent) unless ok
+        ok, wait_ms = acquire(token, eff_kind, eff_limit, eff_span_ms)
+        raise OverLimitError.new(@name, wait_ms / 1000.0, poll: eff_kind == :concurrent) unless ok
 
         begin
           yield
         ensure
-          release(token) if @kind == :concurrent
+          release(token) if eff_kind == :concurrent
         end
       end
 
       # Non-mutating O(1)/O(log N) usage snapshot for this limiter.
       def info
+        active, eff_kind, eff_limit, eff_span_ms = effective_rule
         now = (Time.now.to_f * 1000).to_i
         used, ttl_ms = pool.with do |r|
-          case @kind
+          case eff_kind
           when :concurrent
             [r.zcount(key, "(#{now}", "+inf").to_i, r.pttl(key).to_i]
           when :window
-            step = [@span_ms / 25, 1].max
-            cutoff = now - @span_ms
+            step = [eff_span_ms / 25, 1].max
+            cutoff = now - eff_span_ms
             fields = r.hgetall(key) || {}
             sum = 0
             fields.each do |bk, cnt|
@@ -87,11 +148,20 @@ module KBatch
             end
             [sum, r.pttl(key).to_i]
           else
-            bkey = "#{key}:#{now - (now % @span_ms)}"
+            bkey = "#{key}:#{now - (now % eff_span_ms)}"
             [r.get(bkey).to_i, r.pttl(bkey).to_i]
           end
         end
-        { name: @name, kind: @kind, limit: @limit, used: [used, 0].max, remaining: [@limit - [used, 0].max, 0].max, ttl_ms: [ttl_ms, 0].max }
+        {
+          name: @name,
+          kind: eff_kind,
+          limit: eff_limit,
+          span_ms: eff_span_ms,
+          enabled: active,
+          used: [used, 0].max,
+          remaining: [eff_limit - [used, 0].max, 0].max,
+          ttl_ms: [ttl_ms, 0].max
+        }
       end
 
       def reset!
@@ -99,6 +169,23 @@ module KBatch
       end
 
       private
+
+      def effective_rule
+        return [false, @kind, @limit, @span_ms] unless KBatch.config.rate_limiting_enabled
+
+        cluster_on, rules = RateLimit.cached_config(pool)
+        return [false, @kind, @limit, @span_ms] unless cluster_on
+
+        ro = rules[@name]
+        return [true, @kind, @limit, @span_ms] unless ro
+
+        return [false, @kind, @limit, @span_ms] if ro["enabled"] == false
+
+        k = %w[concurrent window bucket].include?(ro["kind"].to_s) ? ro["kind"].to_sym : @kind
+        lim = ro["limit"].to_i >= 1 ? ro["limit"].to_i : @limit
+        sp = ro["span_ms"].to_i >= 1 ? ro["span_ms"].to_i : @span_ms
+        [true, k, lim, sp]
+      end
 
       def pool
         @redis_pool || KBatch.client.rate_limit_redis_pool
@@ -108,12 +195,12 @@ module KBatch
         "#{KEY_PREFIX}#{@name}"
       end
 
-      def acquire(token)
+      def acquire(token, eff_kind = @kind, eff_limit = @limit, eff_span_ms = @span_ms)
         res = pool.with do |r|
           LuaScripts.eval_script(
             r, :rate_limit,
             keys: [key],
-            argv: [@kind.to_s, @limit, @span_ms, (Time.now.to_f * 1000).to_i, token]
+            argv: [eff_kind.to_s, eff_limit, eff_span_ms, (Time.now.to_f * 1000).to_i, token]
           )
         end
         [res[0].to_i == 1, res[1].to_i]

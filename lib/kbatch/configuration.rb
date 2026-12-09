@@ -37,6 +37,7 @@ module KBatch
   class Configuration
     attr_accessor :brokers, :redis_url, :redis_pool_size,
                   :rate_limit_redis_url, :rate_limit_redis_pool_size,
+                  :rate_limiting_enabled,
                   :service_name, :env,
                   :concurrency, :workers, :prefetch, :queues, :lease_ttl_sec,
                   :global_fair_budget, :web_auth, :web_actor,
@@ -57,6 +58,8 @@ module KBatch
       # primary at 50M+ jobs/hr). Nil/empty reuses @redis_url with zero extra connections.
       @rate_limit_redis_url = ENV["KBATCH_RATE_LIMIT_REDIS_URL"]
       @rate_limit_redis_pool_size = Integer(ENV.fetch("KBATCH_RATE_LIMIT_REDIS_POOL", @redis_pool_size.to_s))
+      rl_env = ENV.fetch("KBATCH_RATE_LIMITING_ENABLED", "1").to_s.strip.downcase
+      @rate_limiting_enabled = !%w[0 false off no].include?(rl_env)
       @service_name = ENV["KBATCH_SERVICE_NAME"]
       @env = ENV["KBATCH_ENV"] || ENV["RAILS_ENV"] || "production"
       @concurrency = Integer(ENV.fetch("KBATCH_CONCURRENCY", "4"))

@@ -529,7 +529,7 @@ module KBatch
 
       def ack_flush_loop
         until @bg_stop
-          sleep(0.01)
+          sleep(0.05)
           begin
             flush_acks_now!
           rescue StandardError => e

@@ -62,6 +62,7 @@ module KBatch
     KEY_CFG_TENANT_GUARD   = "kb:cfg:tenant_guard"
     KEY_CFG_CRON           = "kb:cfg:cron"
     KEY_CFG_CLUSTER        = "kb:cfg:cluster"
+    KEY_CFG_RATELIMITS     = "kb:cfg:ratelimits"
 
     KEY_OPS_COMMANDS      = "kb:ops:commands"
     KEY_OPS_RESULT_PREFIX = "kb:ops:result:"

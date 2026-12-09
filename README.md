@@ -412,6 +412,28 @@ end
 - When a limiter is full, `#within` raises `KBatch::OverLimitError`. The worker engine reschedules the job with jitter **without consuming a retry attempt** and **without counting an error** (status `resched`), up to `KBatch::RateLimit::MAX_RESCHEDULES` (`20`), after which it falls through as an ordinary failure.
 - Inspect or reset any limiter in $O(1)$: `SLIDING_QUOTA.info` (`{ limit:, used:, remaining:, ttl_ms: }`), `SLIDING_QUOTA.reset!`.
 
+### Choosing the Right Rate Limiter (`concurrent` vs `window` vs `bucket`)
+
+| Limiter | What It Limits | Redis Structure & RAM | Boundary Behavior | Wait / Retry Behavior | Best Used For |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`concurrent`** | Max **simultaneous in-flight** executions at any instant across all pods. | ZSET (`kb:rl:<name>`) storing active holder tokens scored by lease expiry (`~80 B × limit`). | N/A — slot is released immediately when `#within` returns (or auto-reclaimed after `lease` seconds if a pod crashes). | Polls with jittered exponential backoff because it cannot predict when an active holder will finish. | Protecting **connection pools**, **DB primaries**, **slow partner APIs**, or **memory-heavy jobs** (e.g. PDF generation, ML inference) where concurrency — not total calls/min — causes overload. |
+| **`window`** | Max calls in **any rolling interval** (e.g. any 60-second span, no boundary spikes). | $O(1)$ 25-sub-bucket Redis Hash (`<= 26` fields, `~260 B` constant RAM even at `limit = 1_000_000`). | **Smooth — zero boundary burst.** Interpolates the oldest overlapping sub-bucket so a burst at `00:59` + `01:00` cannot double the allowed rate. | Returns the exact sub-bucket wait time until capacity opens up, plus small jitter. | **External REST / webhook APIs** (Stripe, Twilio, Shopify, Slack) that enforce strict rolling RPM/RPS quotas and return `429 Too Many Requests` on boundary bursts. |
+| **`bucket`** | Max calls per **fixed epoch-aligned interval** (e.g. `14:00:00–14:59:59`, resets at `15:00:00`). | Single Redis String counter (`kb:rl:<name>:<epoch_slot>`, `~64 B` RAM) with `PEXPIRE`. | **Hard reset at interval boundary.** Allows up to `2× limit` across a boundary (e.g. `limit` at `14:59:59` and `limit` at `15:00:00`), then blocks until the next boundary. | Sleeps until the exact start of the next fixed interval (`interval - (now % interval)`), plus jitter. | **Daily / hourly billing quotas**, **vendor monthly/hourly caps** that reset on the clock (e.g. "20,000 emails/hour" or "100,000 API calls/day"), or ultra-cheap coarse throttling. |
+
+**Rule of thumb:**
+- Use **`concurrent`** when the downstream bottleneck is *parallelism* (connections, CPU, RAM).
+- Use **`window`** for *smooth per-second / per-minute API rate limits* (default choice for third-party APIs).
+- Use **`bucket`** for *clock-aligned hourly / daily quotas* or when you want the absolute cheapest single-`INCR` counter.
+- You can **nest** them (as shown above) — e.g. `concurrent` to cap open sockets + `window` to cap requests/minute + `bucket` to cap daily spend.
+
+### Disabling & Live-Configuring Rate Limiters (Web UI + Env)
+
+- **Disable locally via env:** Set `KBATCH_RATE_LIMITING_ENABLED=0` (or `KBatch.config.rate_limiting_enabled = false`) to bypass all rate limiters with **zero Redis Lua calls**.
+- **Disable or tune live from the Web UI (`/kbatch/config` → Rate Limiting):**
+  - Toggle **Rate Limiting Enabled / Disabled** cluster-wide (`kb:cfg:cluster["rate_limiting_enabled"]`).
+  - Create, edit, disable, or reset individual named limiters (`kb:cfg:ratelimits`) — changes propagate to all Go and Ruby workers within **2 seconds** without restarts.
+- **Offload to a dedicated Redis:** Set `KBATCH_RATE_LIMIT_REDIS_URL` if rate-limited traffic exceeds 10–15% of total volume to keep `rate_limit.lua` completely off the core coordinator Redis.
+
 ---
 
 ## 10. Multi-Tenant Fairness (WFQ) & Tenant Guard

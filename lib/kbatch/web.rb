@@ -166,12 +166,52 @@ module KBatch
         d = fetch_dashboard
         procs = queries.processes
         hlth = queries.health
-        overrides = with_redis { |r| r.hgetall(Keys::KEY_CFG_CLUSTER) } || {}
+        overrides, raw_rl = with_redis do |r|
+          r.pipelined do |pipe|
+            pipe.hgetall(Keys::KEY_CFG_CLUSTER)
+            pipe.hgetall(Keys::KEY_CFG_RATELIMITS)
+          end
+        end
+        overrides ||= {}
+        raw_rl ||= {}
         cfg = KBatch.config
         enc_ids = cfg.arg_crypt ? cfg.arg_crypt.key_ids : []
+        rl_cluster_raw = overrides["rate_limiting_enabled"].to_s.strip.downcase
+        rl_cluster_on = !%w[0 false off no].include?(rl_cluster_raw)
+        rl_enabled = cfg.rate_limiting_enabled && rl_cluster_on
+        rate_limits = raw_rl.map do |name, raw|
+          rule = begin
+            JSON.parse(raw)
+          rescue StandardError
+            {}
+          end
+          kind = %w[concurrent window bucket].include?(rule["kind"].to_s) ? rule["kind"].to_sym : :window
+          lim = [rule["limit"].to_i, 1].max
+          span_ms = [rule["span_ms"].to_i, 1].max
+          en = rule["enabled"] != false
+          usage = begin
+            RateLimit::Limiter.new(name, kind, lim, span_ms / 1000.0).info
+          rescue StandardError
+            { used: 0, remaining: lim, ttl_ms: 0 }
+          end
+          {
+            name: name,
+            kind: kind.to_s,
+            limit: lim,
+            span_ms: span_ms,
+            enabled: en,
+            used: usage[:used].to_i,
+            remaining: usage[:remaining].to_i,
+            ttl_ms: usage[:ttl_ms].to_i,
+            updated_at_ms: rule["updated_at_ms"].to_i
+          }
+        end.sort_by { |r| r[:name] }
         json_response(200, d.slice(:queues, :paused_queues, :cron_specs, :cron_states, :tenant_guard, :handlers, :tenants).merge(
           cluster_overrides: overrides,
           cluster_schema: CLUSTER_CONFIG_SCHEMA,
+          rate_limiting_enabled: rl_enabled,
+          rate_limiting_env_enabled: cfg.rate_limiting_enabled,
+          rate_limits: rate_limits,
           control_pods: procs[:control_pods],
           workers: procs[:workers],
           redis: hlth[:redis],
@@ -181,6 +221,7 @@ module KBatch
             brokers: cfg.brokers,
             redis_pool_size: cfg.redis_pool_size,
             rate_limit_redis_configured: !cfg.rate_limit_redis_url.to_s.empty?,
+            rate_limiting_enabled: cfg.rate_limiting_enabled,
             encryption_key_ids: enc_ids,
             spill_to_redis: cfg.spill_to_redis,
             max_spill_size: cfg.max_spill_size,
@@ -188,6 +229,54 @@ module KBatch
             lease_ttl_sec: cfg.lease_ttl_sec
           }
         ))
+
+      when ["POST", "/api/config/rate_limiting"]
+        body = parse_body(req)
+        enabled = body["enabled"] != false && !%w[0 false off no].include?(body["enabled"].to_s.strip.downcase)
+        with_redis do |r|
+          r.pipelined do |pipe|
+            pipe.hset(Keys::KEY_CFG_CLUSTER, "rate_limiting_enabled", enabled ? "true" : "false")
+            pipe.publish(Keys::CHANNEL_CONFIG_CHANGED, "rate_limiting")
+          end
+        end
+        RateLimit.clear_config_cache!
+        audit!(env, "rate_limiting_toggle", { "enabled" => enabled })
+        json_response(200, { ok: true, enabled: enabled })
+
+      when ["POST", "/api/config/rate_limits"]
+        body = parse_body(req)
+        name = body["name"].to_s.strip
+        return json_response(422, { error: "name is required" }) if name.empty? || name.length > 128
+
+        kind = body["kind"].to_s.strip.downcase
+        kind = "window" if kind.empty?
+        unless %w[concurrent window bucket].include?(kind)
+          return json_response(422, { error: "kind must be concurrent, window, or bucket" })
+        end
+
+        limit = Integer(body["limit"])
+        span_ms = Integer(body["span_ms"])
+        return json_response(422, { error: "limit must be >= 1" }) if limit < 1
+        return json_response(422, { error: "span_ms must be >= 1" }) if span_ms < 1
+
+        enabled = body.key?("enabled") ? (body["enabled"] != false) : true
+        rule = {
+          "name" => name,
+          "kind" => kind,
+          "limit" => limit,
+          "span_ms" => span_ms,
+          "enabled" => enabled,
+          "updated_at_ms" => (Time.now.to_f * 1000).to_i
+        }
+        with_redis do |r|
+          r.pipelined do |pipe|
+            pipe.hset(Keys::KEY_CFG_RATELIMITS, name, JSON.generate(rule))
+            pipe.publish(Keys::CHANNEL_CONFIG_CHANGED, "rate_limits")
+          end
+        end
+        RateLimit.clear_config_cache!
+        audit!(env, "rate_limit_upsert", rule)
+        json_response(200, { ok: true, rule: rule })
 
       when ["POST", "/api/config/cluster"]
         body = parse_body(req)
@@ -467,7 +556,25 @@ module KBatch
         json_response(200, enqueue_op(env, op, Codec.stringify_deep(body["params"] || {}), Array(body["ids"]).map(&:to_s)))
 
       else
-        json_response(404, { error: "not_found" })
+        if req.request_method == "POST" && path =~ %r{\A/api/config/rate_limits/([^/]+)/reset\z}
+          name = URI.decode_www_form_component(Regexp.last_match(1))
+          RateLimit.reset!(name)
+          audit!(env, "rate_limit_reset", { "name" => name })
+          json_response(200, { ok: true, name: name })
+        elsif req.request_method == "DELETE" && path =~ %r{\A/api/config/rate_limits/([^/]+)\z}
+          name = URI.decode_www_form_component(Regexp.last_match(1))
+          with_redis do |r|
+            r.pipelined do |pipe|
+              pipe.hdel(Keys::KEY_CFG_RATELIMITS, name)
+              pipe.publish(Keys::CHANNEL_CONFIG_CHANGED, "rate_limits")
+            end
+          end
+          RateLimit.clear_config_cache!
+          audit!(env, "rate_limit_delete", { "name" => name })
+          json_response(200, { ok: true, name: name })
+        else
+          json_response(404, { error: "not_found" })
+        end
       end
     rescue ArgumentError, TypeError, Oj::ParseError, EncodingError => e
       json_response(422, { error: e.message })
