@@ -12,6 +12,7 @@ module KBatch
     FAIR_THROUGHPUT = "throughput"
 
     DEFAULT_QUEUE      = "default"
+    CALLBACKS_QUEUE    = "callbacks"
     DEFAULT_PRIORITY   = 50
     MAX_QUEUE_NAME_LEN = 64
 

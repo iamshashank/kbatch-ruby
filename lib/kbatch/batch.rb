@@ -299,7 +299,15 @@ module KBatch
       client.watcher.refresh_if_stale!
       h_spec = client.watcher.handler(jt) || Worker.registered_specs[jt] || {}
       rt = (h_spec["runtime"] || (jt.include?("::") ? Keys::RUNTIME_RUBY : Keys::RUNTIME_GO)).to_s
-      q = Keys.sanitize_name(h_spec["queue"] || Keys::DEFAULT_QUEUE)
+      cb_queue = spec.is_a?(Hash) ? (spec[:queue] || spec["queue"]).to_s.strip : ""
+      q =
+        if !cb_queue.empty?
+          Keys.sanitize_name(cb_queue)
+        elsif !h_spec["queue"].to_s.strip.empty?
+          Keys.sanitize_name(h_spec["queue"])
+        else
+          Keys::CALLBACKS_QUEUE
+        end
       extra_args = spec.is_a?(Hash) ? Codec.stringify_deep(spec[:args] || spec["args"] || {}) : {}
 
       env = {

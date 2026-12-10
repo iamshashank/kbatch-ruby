@@ -332,6 +332,7 @@ Rules that make cross-runtime safe: `args` is always a JSON **object**; Ruby han
 - **`on_death`:** Fires **at most once**, immediately when the **first** job in the batch permanently fails (hits DLT), without waiting for sibling jobs to finish.
 - **`on_complete`:** Fires once every job in the sealed batch has reached a terminal state (`ok`, `expired`, or `dlt`).
 - **`on_success`:** Fires once every job in the sealed batch succeeded (`ok` or `expired`, with `failed_count == 0`). If a `"complete"` batch's failed jobs are later replayed from DLT and succeed, the batch upgrades `"complete" -> "success"` and fires `on_success`.
+- **Callback Queue / Dedicated Topic Routing:** You can pass `queue: "callbacks"` (or any dedicated queue name, like Sidekiq's `batch.callback_queue`) in `on_complete` / `on_success` / `on_death`. Queue precedence is: per-batch `queue:` → callback worker's registered `kbatch_options queue:` → `KBatch::Keys::CALLBACKS_QUEUE` (`"callbacks"`, routing to `kbatch.jobs.<rt>.callbacks`). Using a dedicated `callbacks` topic ensures callbacks never lag behind regular job queues.
 - Every callback receives `"batch_id"` and `"event"` (`"success" | "complete" | "death"`) merged into its `args`.
 
 ---
